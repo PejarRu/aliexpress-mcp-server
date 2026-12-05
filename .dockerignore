@@ -1,0 +1,9 @@
+.git
+.env
+.env.*
+!.env.example
+**/credentials
+**/*cookies*.json
+**/aliexpress.json
+**/__pycache__
+.venv

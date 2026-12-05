@@ -7,3 +7,11 @@ _diag_*.py
 _diag_*.html
 _diag_*.json
 .commitmsg
+
+# Private deployment files
+.env
+.env.*
+!.env.example
+credentials/
+**/aliexpress.json
+**/*cookies*.json
