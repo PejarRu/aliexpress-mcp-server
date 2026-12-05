@@ -234,14 +234,19 @@ def selected_shipping(data,requested_sku=""):
     for layout in sku_mapping(data.get("SHIPPING")).get("originalLayoutResultList") or []:
         b=sku_mapping(sku_mapping(layout).get("bizData"))
         if b.get("shipToCode")!="ES":continue
+        display=b.get("displayCurrency")
+        formatted=parse_eur_price(b.get("formattedAmount"))
+        if display not in (None,"EUR") or (display is None and formatted is None):continue
         amount=b.get("displayAmount")
         if isinstance(amount,(float,int)) and not isinstance(amount,bool) and math.isfinite(amount) and amount>=0:
             cost=float(amount)
         else:
             cost=parse_eur_price(amount)
-        if cost is None and str(b.get("shippingFee","")).lower()=="free":cost=0.0
+        if cost is None:cost=formatted
+        if cost is None and display=="EUR" and str(b.get("shippingFee","")).lower()=="free":cost=0.0
+        if formatted is not None and cost is not None and abs(formatted-cost)>0.005:continue
         if cost is None:continue
-        return {"sku_id":selected or None,"cost":cost,"origin":b.get("shipFrom"),"eta_min":b.get("displayEtaMinDate"),"eta_max":b.get("displayEtaMaxDate")},""
+        return {"sku_id":selected or None,"cost":cost,"quantity":b.get("quantity") if type(b.get("quantity")) is int else None,"currency":"EUR","origin":b.get("shipFrom"),"eta_min":b.get("displayEtaMinDate"),"eta_max":b.get("displayEtaMaxDate")},""
     return None,"Shipping to ES not verified; no confirmed shipping price returned."
 
 public_product_details=get_product_details
@@ -253,10 +258,10 @@ def get_product_details(item_id:str="",url:str="")->str:
     try:data=catalog_pdp(item_id)
     except Exception:data=None
     if not data:
-        return public_product_details(item_id)+"\nSKU prices and stock NOT VERIFIED. Do not compare specific variants using this listing price."
+        return public_product_details(item_id)+"\nPublic fallback only; authenticated SKU price not verified. SKU prices and stock NOT VERIFIED. Do not compare specific variants using this listing price."
     rows,selected=read_variants(data)
     title=sku_mapping(data.get("PRODUCT_TITLE")).get("text") or sku_mapping(sku_mapping(data.get("GLOBAL_DATA")).get("globalData")).get("subject") or item_id
-    lines=[str(title),PUBLIC+"/item/"+item_id+".html","Region requested: Spain; displayed SKU currency: EUR only."]
+    lines=[str(title),PUBLIC+"/item/"+item_id+".html","Region requested: Spain; displayed SKU currency: EUR only. Pricing context: "+str(data.get("_pricing_context","unknown"))+". This is a listing quote, not checkout."]
     meta=u._extract_pdp_fields({"data":{"result":data}},item_id)
     if meta.get("rating") is not None:lines.append(f'Rating: {meta["rating"]}/5; reviews: {meta.get("review_count") or "unverified"}')
     if meta.get("seller_name"):lines.append(f'Seller: {meta["seller_name"]}')
@@ -281,9 +286,9 @@ def get_product_details(item_id:str="",url:str="")->str:
             lines.append(line)
     shipping,note=selected_shipping(data)
     if shipping:
-        lines.append(f'Shipping to ES for selected SKU {shipping["sku_id"] or "unverified"} ONLY: {shipping["cost"]:.2f} EUR; origin {shipping["origin"] or "unverified"}; ETA {shipping["eta_min"] or "?"} – {shipping["eta_max"] or "?"}. Do not apply this shipping rate to other SKUs without verification.')
+        lines.append(f'Shipping to ES for selected SKU {shipping["sku_id"] or "unverified"} ONLY (API quantity {shipping["quantity"] if shipping["quantity"] is not None else "unverified"}): {shipping["cost"]:.2f} EUR; origin {shipping["origin"] or "unverified"}; ETA {shipping["eta_min"] or "?"} – {shipping["eta_max"] or "?"}. Do not apply this shipping rate to other SKUs without verification.')
     else:lines.append(note)
-    lines.append("Import charges and checkout discounts are not verified.")
+    lines.append("Import charges and checkout discounts are not verified. Use get_purchase_quote for a quantity-specific estimate and get_checkout_preview for existing cart lines.")
     return "\n".join(lines)
 
 def get_shipping_estimate(item_id:str,sku_id:str="")->str:
@@ -295,16 +300,19 @@ def get_shipping_estimate(item_id:str,sku_id:str="")->str:
     if not data:return "Shipping to Spain could not be verified."
     ship,note=selected_shipping(data,sku_id)
     if not ship:return note
-    return f'Shipping to ES for item {item_id}, selected SKU {ship["sku_id"] or "unverified"}:\n  Cost: {ship["cost"]:.2f} EUR\n  Estimated delivery: {ship["eta_min"] or "?"} – {ship["eta_max"] or "?"}\n  Ships from: {ship["origin"] or "unverified"}\n  Import charges not verified. Rate applies only to the API-selected SKU.'
+    return f'Shipping to ES for item {item_id}, selected SKU {ship["sku_id"] or "unverified"}:\n  Cost: {ship["cost"]:.2f} EUR for API quantity {ship["quantity"] if ship["quantity"] is not None else "unverified"}; pricing context {data.get("_pricing_context","unknown")}\n  Estimated delivery: {ship["eta_min"] or "?"} – {ship["eta_max"] or "?"}\n  Ships from: {ship["origin"] or "unverified"}\n  Import charges not verified. Rate applies only to the API-selected SKU.'
 
 # Incremental integration: public catalog and bounded, read-only cart traversal.
-import base64, gzip, threading, time, copy
+import base64, gzip, threading, time, copy, uuid
+from decimal import Decimal, ROUND_HALF_UP
+from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import parse_qs
 
 REGION = "site=glo&c_tp=EUR&region=ES&b_locale=es_ES"
 RENDER = "mtop.aliexpress.trade.cart.render"
 APPEND = "mtop.aliexpress.trade.cart.async"
+CHECKOUT = "mtop.aliexpress.checkout.renderOrder"
 PDP = ("mtop.aliexpress.pdp.pc.query", "mtop.aliexpress.itemdetail.pc.asyncPCDetail", "mtop.aliexpress.itemdetail.msite")
 CART_REFERER = u.BASE_URL + "/p/shoppingcart/index.html"
 _lock = threading.Lock()
@@ -330,8 +338,28 @@ def append_snapshot_ok(data):
 def cart_payload():
     return {"_currency":"EUR","shipToCountry":"ES","_saasRegion":"aeg","locale":"en_US",
             "bizParams":json.dumps({"platformType":"DESKTOP","pcChoiceNewCart":1})}
+def checkout_payload(ids,context=None):
+    return {"ultronVersion":"3.0","_saasRegion":"aeg","pageType":"Shipping","_currency":"EUR","locale":"en_US",
+        "extraParam":json.dumps({"locale":"en_US","intentional_currency":"EUR","buyerCountry":"ES","platformType":"PC","siteType":"","af":"","sk":""}),
+        "shippingAddressId":"0","buyParams":json.dumps({"orderFrom":"SELECTIVE_CARTS","items":[{"cartId":i} for i in ids]}),
+        "contextID":context or "PlaceOrder_"+str(uuid.uuid4())}
+def checkout_payload_ok(payload):
+    if not isinstance(payload,dict):return False
+    try:
+        bp=json.loads(payload["buyParams"]); ids=[x["cartId"] for x in bp["items"]]
+        context=payload["contextID"]
+        return (1<=len(ids)<=30 and len(set(ids))==len(ids) and all(isinstance(i,str) and re.fullmatch(r"[0-9]{1,30}",i) for i in ids)
+                and isinstance(context,str) and re.fullmatch(r"PlaceOrder_[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}",context) is not None
+                and payload==checkout_payload(ids,context))
+    except (ValueError,TypeError,KeyError):return False
 def check_request(req):
     if req.method != "POST": return _old_check(req)
+    if req.url.scheme=="https" and req.url.host=="acs.aliexpress.com" and req.url.path=="/h5/"+CHECKOUT+"/1.0/":
+        try:
+            form=parse_qs(req.content.decode(),strict_parsing=True)
+            if set(form)!={"data"} or len(form["data"])!=1 or not checkout_payload_ok(json.loads(form["data"][0])):raise ValueError()
+            return
+        except Exception:raise RuntimeError("Blocked non-preview checkout POST") from None
     if req.url.scheme != "https" or req.url.host != "acs.aliexpress.com" or req.url.path != "/h5/"+APPEND+"/1.0/":
         raise RuntimeError("Blocked non-read request")
     try:
@@ -346,7 +374,7 @@ def check_request(req):
 
 class ReadFailure(Exception): pass
 def wire(api,payload,cookies,referer,method="GET",client=None):
-    if api not in (*PDP,RENDER,APPEND) or (method=="POST") != (api==APPEND):
+    if api not in (*PDP,RENDER,APPEND,CHECKOUT) or method != ("POST" if api in (APPEND,CHECKOUT) else "GET"):
         raise ReadFailure("unsupported_request")
     for attempt in range(2):
         data=json.dumps(payload,separators=(",",":"),ensure_ascii=False)
@@ -387,23 +415,42 @@ def anonymous_pdp(api,payload,referer):
         finally:
             _anon.clear(); _anon.update({k:cookies[k] for k in ("_m_h5_tk","_m_h5_tk_enc") if k in cookies}); _anon_time=time.monotonic()
 
-def catalog_pdp(item_id,sku_id=""):
-    payload={"productId":item_id,"_currency":"EUR","_lang":"es_ES","country":"ES","channel":"","sourceType":"pc","pdp_ext_f":""}
-    if sku_id: payload["skuId"]=sku_id
+def scoped_pdp(item_id,sku_id="",quantity=None,country="ES",pricing_mode="auto"):
+    # This deployment verifies EUR pricing. Do not silently substitute Spain for other destinations.
+    if not re.fullmatch(r"[A-Z]{2}",country):raise ReadFailure("invalid_country")
+    if pricing_mode not in ("auto","public","authenticated"):raise ReadFailure("invalid_pricing_mode")
+    if country!="ES" and pricing_mode!="public":raise ReadFailure("authenticated_destination_not_supported")
+    cookies={}
+    if pricing_mode!="public":
+        try:cookies=dict(load_cookies())
+        except ValueError:raise ReadFailure("authentication_required") from None
+        if pricing_mode=="authenticated" and not cookies:raise ReadFailure("authentication_required")
+    mode="authenticated" if cookies else "public"
+    region=f"site=glo&c_tp=EUR&region={country}&b_locale=es_ES"
+    if cookies:cookies["aep_usuc_f"]=region
+    payload={"productId":item_id,"_currency":"EUR","_lang":"es_ES","country":country,"channel":"","sourceType":"pc","pdp_ext_f":""}
+    if sku_id:payload["skuId"]=sku_id
+    if quantity is not None:payload["quantity"]=quantity
     ref=PUBLIC+"/item/"+item_id+".html"
-    # Preserve account-specific prices and shipping when authorized; anonymous fallback also works without a session.
-    try: cookies=dict(load_cookies())
-    except ValueError: cookies={}
-    if cookies: cookies["aep_usuc_f"]=REGION
-    for use_account in ([True,False] if cookies else [False]):
-        for api in PDP:
-            try: d=wire(api,payload,cookies,ref) if use_account else anonymous_pdp(api,payload,ref)
-            except ReadFailure as e:
-                if str(e)=="interactive_validation_required": return None
-                continue
-            result=mapping(d.get("result"))
-            if result.get("PRODUCT_TITLE") and (result.get("SKU") or result.get("SHIPPING")): return result
-    return None
+    last="upstream_unavailable"
+    for api in PDP:
+        try:
+            if cookies:d=wire(api,payload,cookies,ref)
+            elif country=="ES":d=anonymous_pdp(api,payload,ref)
+            else:d=wire(api,payload,{"aep_usuc_f":region},ref)
+        except ReadFailure as e:
+            last=str(e)
+            if last in ("interactive_validation_required","token_expired"):raise
+            continue
+        result=mapping(d.get("result"))
+        if result.get("PRODUCT_TITLE") and (result.get("SKU") or result.get("SHIPPING")):
+            return result,mode
+    raise ReadFailure(last)
+def catalog_pdp(item_id,sku_id=""):
+    try:
+        d,mode=scoped_pdp(item_id,sku_id)
+        return {**d,"_pricing_context":mode}
+    except ReadFailure:return None
 
 old_public_cards=public_cards
 def number(v):
@@ -439,7 +486,7 @@ def search_products(query:str,min_rating:float=0,max_price:float=0,sort_by:str="
     except Exception as e: return {"status":"upstream_unavailable","items":[],"error":type(e).__name__}
     rows=[r for r in rows if (not min_rating or r["rating"] is not None and r["rating"]>=min_rating) and (not max_price or r["price"] is not None and r["price"]<=max_price)]
     if sort_by.startswith("price_"): rows.sort(key=lambda r:r["price"] if r["price"] is not None else (float("inf") if sort_by=="price_asc" else -1),reverse=sort_by=="price_desc")
-    return {"status":"ok" if rows else "no_verified_matches","country":"ES","currency":"EUR","matched_on_page":len(rows),"returned_items":min(25,len(rows)),"items":[{**r,"url":PUBLIC+"/item/"+r["item_id"]+".html"} for r in rows[:25]],"warning":"Listing prices may be promotional and variant-dependent; verify the exact SKU."}
+    return {"status":"ok" if rows else "no_verified_matches","country":"ES","currency":"EUR","matched_on_page":len(rows),"returned_items":min(25,len(rows)),"items":[{**r,"price_scope":"public_listing_minimum_not_verified_sku","url":PUBLIC+"/item/"+r["item_id"]+".html"} for r in rows[:25]],"warning":"Listing prices may be promotional and variant-dependent; verify the exact SKU."}
 
 def merge_state(old,new):
     out=copy.deepcopy(old)
@@ -538,10 +585,157 @@ def view_cart(max_pages:int=15)->dict[str,Any]:
     if not complete and reason is None: reason="count_mismatch_or_missing_pagination"
     return {"status":"ok" if complete else ("partial" if pages else "unavailable"),"complete":complete,"total_items":count,"returned_items":len(items),"pages_fetched":len(pages),"has_more":False if complete else (True if more is True or (count is not None and count>len(items)) else None),"reason":reason,"selected_items_reported":checked,"known_quantity_sum":sum(x["quantity"] for x in items if type(x["quantity"]) is int),"unavailable_items":sum(x["available"] is False for x in items),"separate_carts":channels,"scope":"main_cart","items":items,"summary":summary,"warning":"Summary applies only to selected items; separate business carts are not included. Do not infer a full-cart total or convert currencies silently."}
 
+def eur_money(value):
+    return {"amount":value,"currency":"EUR"} if number(value) is not None else None
+def decimal_sum(*values):
+    return float(sum((Decimal(str(x)) for x in values),Decimal(0)).quantize(Decimal("0.01"),rounding=ROUND_HALF_UP))
+def quote_shipping(data,item_id,sku_id,country,quantity,shipping_method=""):
+    _,selected=read_variants(data)
+    if selected!=sku_id:return [],"sku_not_confirmed"
+    options=[]
+    for layout in sequence(mapping(data.get("SHIPPING")).get("originalLayoutResultList")):
+        b=mapping(mapping(layout).get("bizData"))
+        if str(b.get("itemId"))!=item_id or b.get("shipToCode")!=country:continue
+        if shipping_method and b.get("deliveryOptionCode")!=shipping_method:continue
+        display=b.get("displayCurrency"); formatted=parse_eur_price(b.get("formattedAmount"))
+        if display not in (None,"EUR") or (display is None and formatted is None):continue
+        amount=number(b.get("displayAmount")) if display=="EUR" else None
+        if amount is None:amount=formatted
+        if amount is None and display=="EUR" and str(b.get("shippingFee","")).lower()=="free":amount=0.0
+        if amount is None or (formatted is not None and abs(amount-formatted)>0.005):continue
+        observed=b.get("quantity") if type(b.get("quantity")) is int else None
+        options.append({"cost":eur_money(amount),"quantity":observed,"quantity_verified":observed==quantity,"method":b.get("deliveryOptionCode"),"provider":b.get("deliveryProviderName"),"origin":b.get("shipFromCode"),"eta_min":b.get("displayEtaMinDate"),"eta_max":b.get("displayEtaMaxDate")})
+    return options,None if any(o["quantity_verified"] for o in options) else "shipping_quantity_or_destination_not_verified"
+def quote_from_pdp(data,item_id,sku_id,quantity,country,mode,shipping_method="",postal_code=""):
+    rows,selected=read_variants(data)
+    v=next((x for x in rows if x["sku_id"]==sku_id),None)
+    prices=mapping(data.get("PRICE"))
+    region=prices.get("region")
+    same=selected==sku_id and str(prices.get("productId"))==item_id and region==country
+    entry=mapping(mapping(prices.get("skuIdStrPriceInfoMap") or prices.get("skuPriceInfoMap")).get(sku_id))
+    target=mapping(prices.get("targetSkuPriceInfo"))
+    observed=mapping(mapping(data.get("QUANTITY_PC")).get("currentSkuQuantityView")).get("currentCount")
+    observed=observed if type(observed) is int else None
+    single=entry.get("sellerByLot") is False and target.get("sellerByLot") is False
+    unit=v["price"] if same and v else None
+    target_price=parse_eur_price(target.get("salePriceString"))
+    price_verified=unit is not None and target_price==unit and observed==quantity and single and v["salable"] is True and (v["limit"] is None or (type(v["limit"]) is int and quantity<=v["limit"])) and (type(v["stock"]) is not int or v["stock"]>=quantity)
+    options,ship_reason=quote_shipping(data,item_id,sku_id,country,quantity,shipping_method)
+    valid=[o for o in options if o["quantity_verified"]]
+    # Do not silently choose the cheapest method if multiple valid quotes exist.
+    ship=valid[0] if len(valid)==1 else None
+    subtotal=float((Decimal(str(unit))*quantity).quantize(Decimal("0.01"),rounding=ROUND_HALF_UP)) if price_verified else None
+    tax=mapping(mapping(data.get("PRICE_EXTEND")).get("taxInfo")).get("content")
+    tax=tax[:400] if isinstance(tax,str) else None
+    vat=True if tax and re.search(r"precio incluye el IVA|IVA incluido|price includes VAT|VAT included",tax,re.I) else None
+    total=decimal_sum(subtotal,ship["cost"]["amount"]) if subtotal is not None and ship else None
+    return {"status":"ok" if total is not None and not postal_code else "partial","pricing_mode":mode,"price_scope":"selected_sku_listing_not_checkout","account_session_used":mode=="authenticated","account_eligibility_verified":False,"account_session_validity_verified":False,"item_id":item_id,"sku_id":sku_id,"observed_sku_id":selected or None,"sku_verified":same,"variant":v["name"] if same and v else None,"quantity_requested":quantity,"quantity_observed":observed,"quantity_verified":observed==quantity,"country_requested":country,"country_observed":region,"currency":"EUR","postal_code_verified":False,"postal_code_requested":bool(postal_code),"displayed_sku_price":eur_money(unit),"unit_price_verified_for_quantity":price_verified,"item_subtotal":eur_money(subtotal),"promotion":v["promo"] if same and v else None,"stock":v["stock"] if same and v else None,"shipping":ship,"shipping_options":options,"shipping_reason":("multiple_shipping_options" if len(valid)>1 else ship_reason) if not ship else None,"vat_included":vat,"tax_evidence":tax,"customs_duty":None,"handling_fee":None,"additional_vat":None,"additional_discounts":None,"known_total":eur_money(total),"known_item_subtotal":eur_money(subtotal),"quote_timestamp":datetime.now(timezone.utc).isoformat(),"checkout_total":None,"price_verified_at_checkout":False,"warning":"Listing estimate only. A matching session, SKU, country and quantity do not establish promotion eligibility or final import charges. Postal-code quotes are not supported. Unknown amounts are null."}
+def get_purchase_quote(item_id:str,sku_id:str,quantity:int=1,country:str="ES",currency:str="EUR",pricing_mode:str="auto",postal_code:str="",shipping_method:str="")->dict[str,Any]:
+    """Estimate a specific AliExpress SKU. Explicit public mode never uses account cookies. Authenticated mode never falls back to public. EUR only; non-ES public destinations experimental. Unknown fees remain null; checkout requires existing cart lines."""
+    if not re.fullmatch(r"[0-9]{6,24}",item_id) or not re.fullmatch(r"[0-9]{1,24}",sku_id) or type(quantity) is not int or not 1<=quantity<=99 or not re.fullmatch(r"[A-Z]{2}",country) or currency!="EUR" or pricing_mode not in ("auto","public","authenticated") or len(postal_code)>20 or len(shipping_method)>100:
+        return {"status":"invalid_or_unsupported_input","checkout_total":None,"price_verified_at_checkout":False}
+    if postal_code:
+        return {"status":"postal_code_not_supported","country_requested":country,"checkout_total":None,"price_verified_at_checkout":False}
+    try:
+        data,mode=scoped_pdp(item_id,sku_id,quantity,country,pricing_mode)
+        return quote_from_pdp(data,item_id,sku_id,quantity,country,mode,shipping_method,postal_code)
+    except ReadFailure as e:return {"status":str(e),"pricing_mode_requested":pricing_mode,"checkout_total":None,"price_verified_at_checkout":False}
+    except Exception:return {"status":"internal_error","checkout_total":None,"price_verified_at_checkout":False}
+
+# Checkout render protocol researched from Infraviored fork. Independent conservative parser:
+# no inferred zero, no assumed currency, no fixed import rule and no cart mutations.
+def checkout_money(value):
+    if isinstance(value,dict):
+        m=money_value(value)
+        if m and m["currency"]=="EUR":return m
+        if "currencyCode" in value and value["currencyCode"]!="EUR":return None
+        # Known nested text content only; never scan arbitrary numbers.
+        return checkout_money(value.get("content")) if "content" in value else None
+    if isinstance(value,str):
+        clean=BeautifulSoup(value,"html.parser").get_text(" ",strip=True)
+        return eur_money(parse_eur_price(clean.lstrip("−-").strip()))
+    return None
+def parse_checkout(data,expected):
+    lines={}; breakdown={}; totals=[]; conflicts=False; invalid=[]
+    blocks=mapping(data.get("data"))
+    for bid,b in blocks.items():
+        f=mapping(mapping(b).get("fields"))
+        if bid.startswith("checkout_order_summary_TOTAL_SUMMARY"):
+            for ln in sequence(f.get("summaryLines")):
+                ln=mapping(ln);kind=ln.get("type")
+                if not isinstance(kind,str) or not re.fullmatch(r"[A-Z0-9_]{1,60}",kind):continue
+                value=checkout_money(mapping(ln.get("content")).get("content"))
+                if kind in breakdown and breakdown[kind]!=value:conflicts=True
+                breakdown[kind]=value
+        if bid.startswith("checkout_order_total"):
+            value=money_value(f.get("preOrderTotal"))
+            if value:totals.append(value)
+        candidates=[f] if bid.startswith("pc_checkout_product_") else sequence(f.get("intentionOrderList")) if bid.startswith("pc_checkout_group_product") and "choice" in bid else []
+        for x in candidates:
+            x=mapping(x);cid=str(x.get("cartIdStr") or x.get("cartId") or "")
+            if not cid:continue
+            qty=x.get("quantity");qty=mapping(qty).get("current") if isinstance(qty,dict) else qty
+            qty=qty if type(qty) is int and qty>0 else None
+            line={"cart_id":cid,"item_id":str(x.get("itemId") or ""),"sku_id":str(x.get("skuIdStr") or x.get("skuId") or "") or None,"quantity":qty,"valid":False if x.get("valid") is False or x.get("status") not in (None,"VALID") else None if x.get("valid") is not True and x.get("status")!="VALID" else True}
+            if cid in lines and lines[cid]!=line:conflicts=True
+            lines[cid]=line
+    for cid,e in expected.items():
+        l=lines.get(cid)
+        if not l or l["item_id"]!=e["item_id"] or l["quantity"]!=e["quantity"] or l["valid"] is False or (l["sku_id"] and l["sku_id"]!=e["sku_id"]):invalid.append(cid)
+    total=totals[0] if totals and all(x==totals[0] for x in totals) and totals[0]["currency"]=="EUR" else None
+    verified=bool(total and not conflicts and set(lines)==set(expected) and not invalid)
+    return {"status":"ok" if verified else "partial","pricing_mode":"checkout","currency":"EUR","requested_lines":len(expected),"returned_lines":len(lines),"lines":list(lines.values()),"line_match_verified":set(lines)==set(expected) and not invalid and not conflicts,"unverified_cart_ids":invalid,"breakdown":breakdown,"discount_amounts_are_magnitudes":True,"item_subtotal":breakdown.get("PRICE"),"shipping":breakdown.get("SHIPPING_FEE"),"discounts":breakdown.get("DISCOUNTS"),"import_charges":breakdown.get("DUTY_TAX_FEE"),"import_discount":breakdown.get("TAX_DISCOUNT_FEE"),"vat":breakdown.get("VAT"),"checkout_total":total if verified else None,"quote_timestamp":datetime.now(timezone.utc).isoformat(),"observed_total_unverified":total if not verified else None,"price_verified_at_checkout":verified,"payment_executed":False,"cart_modified":False,"warning":"Pre-payment render for existing cart lines only. No payment or order creation. Price may change before payment; later carrier/customs charges are not guaranteed. Missing components are unknown, not zero."}
+_checkout_lock=threading.Lock()
+def checkout_existing(cart,cart_ids):
+    if cart.get("complete") is not True:raise ReadFailure("cart_not_complete")
+    lines={x["cart_id"]:x for x in cart["items"]}
+    ids=cart_ids or [x["cart_id"] for x in lines.values() if x.get("selected") is True]
+    if not 1<=len(ids)<=30 or len(set(ids))!=len(ids) or any(not isinstance(i,str) or not re.fullmatch(r"[0-9]{1,30}",i) for i in ids):raise ReadFailure("invalid_or_empty_cart_ids")
+    if any(i not in lines or lines[i].get("available") is not True or type(lines[i].get("quantity")) is not int or lines[i]["quantity"]<1 or not lines[i].get("sku_id") for i in ids):raise ReadFailure("cart_line_not_verified")
+    return {i:lines[i] for i in ids}
+def render_existing(expected):
+    try:cookies=dict(load_cookies())
+    except ValueError:raise ReadFailure("authentication_required") from None
+    if not cookies:raise ReadFailure("authentication_required")
+    payload=checkout_payload(list(expected))
+    if not checkout_payload_ok(payload):raise ReadFailure("invalid_checkout_payload")
+    d=wire(CHECKOUT,payload,cookies,u.BASE_URL+"/p/trade/confirm.html",method="POST")
+    return parse_checkout(d,expected)
+def get_checkout_preview(cart_ids:list[str]|None=None)->dict[str,Any]:
+    """Read AliExpress checkout preview for verified existing main-cart lines, or currently selected lines. Never add, remove, select, place an order or pay."""
+    try:
+        with _checkout_lock:
+            expected=checkout_existing(view_cart(),cart_ids)
+            time.sleep(2)
+            return render_existing(expected)
+    except ReadFailure as e:return {"status":str(e),"checkout_total":None,"price_verified_at_checkout":False,"payment_executed":False}
+    except Exception:return {"status":"internal_error","checkout_total":None,"price_verified_at_checkout":False,"payment_executed":False}
+def get_incremental_cart_cost(cart_ids:list[str])->dict[str,Any]:
+    """Compare checkout totals for selected existing main-cart lines with/without specified existing lines. Does not edit the cart; requires both nonempty sets and two verified renders."""
+    if not cart_ids:return {"status":"invalid_input"}
+    try:
+        with _checkout_lock:
+            cart=view_cart()
+            base=checkout_existing(cart,None)
+            if len(set(cart_ids))!=len(cart_ids) or not set(cart_ids)<=set(base):raise ReadFailure("lines_not_in_selected_cart")
+            rest={i:x for i,x in base.items() if i not in cart_ids}
+            if not rest:raise ReadFailure("comparison_requires_nonempty_baseline")
+            time.sleep(2);a=render_existing(base)
+            if not a["price_verified_at_checkout"]:return {"status":"partial","with_lines":a,"incremental_cost":None}
+            time.sleep(2);b=render_existing(rest)
+            if not b["price_verified_at_checkout"]:return {"status":"partial","with_lines":a,"without_lines":b,"incremental_cost":None}
+            after=checkout_existing(view_cart(),None)
+            sig=lambda ls:sorted((i,x["item_id"],x["sku_id"],x["quantity"]) for i,x in ls.items())
+            if sig(base)!=sig(after):return {"status":"partial","reason":"cart_changed_during_comparison","with_lines":a,"without_lines":b,"incremental_cost":None}
+            diff=decimal_sum(a["checkout_total"]["amount"],-b["checkout_total"]["amount"])
+            return {"status":"ok" if diff is not None else "partial","with_lines":a,"without_lines":b,"incremental_cost":{"amount":diff,"currency":"EUR"} if diff is not None else None,"cart_modified":False,"warning":"Difference between two pre-payment renders; promotions and time may change. Not a standalone item price."}
+    except ReadFailure as e:return {"status":str(e),"incremental_cost":None}
+    except Exception:return {"status":"internal_error","incremental_cost":None}
 
 
-for f in (search_products,get_product_details,get_shipping_estimate,view_cart):
-    u.mcp.remove_tool(f.__name__)
+
+for f in (search_products,get_product_details,get_shipping_estimate,view_cart,get_purchase_quote,get_checkout_preview,get_incremental_cart_cost):
+    if f.__name__ in ("search_products","get_product_details","get_shipping_estimate","view_cart"):u.mcp.remove_tool(f.__name__)
     u.mcp.tool(annotations={"readOnlyHint":True,"destructiveHint":False,"idempotentHint":True,"openWorldHint":True})(f)
 
 u.mcp.settings.stateless_http = True
