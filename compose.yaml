@@ -1,0 +1,23 @@
+services:
+  aliexpress-mcp:
+    build: .
+    restart: unless-stopped
+    environment:
+      MCP_API_TOKEN: ${MCP_API_TOKEN:?Set a private token of at least 32 characters}
+      ALIEXPRESS_CREDENTIALS: /credentials/aliexpress.json
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - aliexpress_credentials:/credentials:ro
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz',timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+volumes:
+  aliexpress_credentials:
