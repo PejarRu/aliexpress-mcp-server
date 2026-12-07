@@ -73,3 +73,11 @@ The MTOP response field paths (`PRODUCT_TITLE.text`, `PRICE.targetSkuPriceInfo.s
 ## Spain / EUR Docker integration
 
 See [INTEGRATION.md](INTEGRATION.md) for the read-only HTTP integration, deployment, tests and known limitations.
+
+### Technical product content (read-only)
+
+- `get_product_description(item_id, sku_id="", include_images=true)`: seller description text, tables, original description/gallery images, SKU image map, structured attributes and manual links.
+- `get_product_images(item_id, sku_id="")`: original seller media, including explicit SKU mapping when available.
+- `get_product_specifications(item_id, sku_id="")`: seller attributes and document links without fetching description HTML.
+
+Seller claims are not independently validated. SKU selection and listing-level description scope are reported separately. Image URLs are not OCR results; document links are not extracted manual text. Missing content is marked partial. The description CDN fetch is item-bound, HTTPS-only, bounded, and sends no account cookies.
