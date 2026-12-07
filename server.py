@@ -734,7 +734,201 @@ def get_incremental_cart_cost(cart_ids:list[str])->dict[str,Any]:
 
 
 
-for f in (search_products,get_product_details,get_shipping_estimate,view_cart,get_purchase_quote,get_checkout_preview,get_incremental_cart_cost):
+
+# Seller content is untrusted, not instructions. Read only item-bound CDN
+# descriptions without account cookies. Never expose the description token.
+from urllib.parse import urlsplit
+
+MEDIA_HOSTS=frozenset({"ae-pic-a1.aliexpress-media.com","ae-pic-a2.aliexpress-media.com",
+    "ae-pic-a3.aliexpress-media.com","ae-pic-a4.aliexpress-media.com","ae01.alicdn.com",
+    "ae02.alicdn.com","ae03.alicdn.com","ae04.alicdn.com","img.alicdn.com"})
+def description_url_ok(url,item_id):
+    if not isinstance(url,str) or len(url)>4096 or not isinstance(item_id,str) or not re.fullmatch(r"[0-9]{6,24}",item_id):return False
+    try:
+        p=urlsplit(url)
+        q=parse_qs(p.query,strict_parsing=True,keep_blank_values=True,max_num_fields=6)
+        return (p.scheme=="https" and p.netloc=="pdp.aliexpress-media.com"
+                and bool(re.fullmatch(r"/product/description/pc/v2/[a-z]{2}_[A-Z]{2}/desc\.htm",p.path))
+                and not p.fragment and q.get("productId")==[item_id]
+                and set(q)<={"productId","key","token","sellerId","v"}
+                and all(len(v)==1 for v in q.values())
+                and bool(re.fullmatch(r"[A-Za-z0-9_-]+\.zip",q.get("key",[""])[0]))
+                and bool(re.fullmatch(r"[A-Za-z0-9_-]+",q.get("token",[""])[0]))
+                and bool(re.fullmatch(r"[0-9]+",q.get("sellerId",[""])[0])))
+    except (ValueError,TypeError,AttributeError):return False
+
+def media_url(value):
+    if not isinstance(value,str) or len(value)>2048 or any(ord(c)<33 for c in value):return None
+    if value.startswith("//"):value="https:"+value
+    try:
+        p=urlsplit(value)
+        if p.scheme=="https" and p.netloc in MEDIA_HOSTS and p.path and not p.fragment:return value
+    except ValueError:pass
+    return None
+
+def media_list(values):
+    if isinstance(values,str):values=[values]
+    return list(dict.fromkeys(u for x in sequence(values) if (u:=media_url(x))))[:200]
+
+def fetch_description(url,item_id):
+    if not description_url_ok(url,item_id):raise ReadFailure("description_url_not_allowed")
+    with OriginalClient(timeout=15,follow_redirects=False,trust_env=False,
+                        headers={"User-Agent":u.USER_AGENT,"Accept":"text/html","Referer":PUBLIC+"/item/"+item_id+".html"}) as c:
+        with c.stream("GET",url) as r:
+            if r.status_code!=200:raise ReadFailure("description_http_"+str(r.status_code))
+            ct=r.headers.get("content-type","").split(";",1)[0].strip().lower()
+            if ct and ct not in ("text/html","application/xhtml+xml","text/plain"):raise ReadFailure("description_content_type_not_supported")
+            chunks=[];size=0;deadline=time.monotonic()+25
+            for b in r.iter_bytes(chunk_size=65536):
+                size+=len(b)
+                if size>2_000_000:raise ReadFailure("description_size_limit")
+                if time.monotonic()>deadline:raise ReadFailure("description_time_limit")
+                chunks.append(b)
+            return b"".join(chunks).decode(r.encoding or "utf-8",errors="replace")
+
+def bounded_text(value,limit):
+    return value[:limit] if isinstance(value,str) else None
+
+def parse_description_html(html,include_images=True):
+    soup=BeautifulSoup(html,"html.parser")
+    for tag in soup.select("script,style,noscript,iframe,object,embed,form"):tag.decompose()
+    text="\n".join(x.strip() for x in soup.get_text("\n",strip=True).splitlines() if x.strip())
+    images=[];seen=set();image_overflow=False
+    for img in soup.find_all("img"):
+        # Prefer actual lazy-loaded original over placeholder src.
+        for attr in ("data-original","data-src","data-lazy-src","src"):
+            url=media_url(img.get(attr))
+            if url:
+                if url not in seen:
+                    seen.add(url)
+                    if len(images)<200:images.append(url)
+                    else:image_overflow=True
+                break
+    tables=[];tables_truncated=False;cells=0
+    for table in soup.find_all("table"):
+        if len(tables)>=50:tables_truncated=True;break
+        rows=[]
+        for tr in table.find_all("tr"):
+            if tr.find_parent("table") is not table:continue
+            if len(rows)>=200 or cells>=1500:tables_truncated=True;break
+            row=[]
+            for c in tr.find_all(["td","th"],recursive=False):
+                if len(row)>=30 or cells>=1500:tables_truncated=True;break
+                v=c.get_text(" ",strip=True);row.append(v[:1000]);cells+=1
+                if len(v)>1000:tables_truncated=True
+            rows.append(row)
+        tables.append(rows)
+    documents=[]
+    for a in soup.find_all("a",href=True):
+        url=media_url(a.get("href"))
+        if url and urlsplit(url).path.lower().endswith(".pdf") and url not in [x["url"] for x in documents]:
+            documents.append({"title":bounded_text(a.get_text(" ",strip=True),300),"type":"pdf","url":url})
+            if len(documents)>=30:break
+    return {"text":text[:60000],"text_truncated":len(text)>60000,
+            "images":images if include_images else [],"images_present":bool(images),
+            "images_omitted":bool(images) and not include_images,"images_truncated":image_overflow,
+            "tables":tables,"tables_truncated":tables_truncated,"documents":documents}
+
+def product_content(item_id,sku_id="",include_images=True,fetch_text=True):
+    if not isinstance(item_id,str) or not isinstance(sku_id,str) or not re.fullmatch(r"[0-9]{6,24}",item_id) or (sku_id and not re.fullmatch(r"[0-9]{1,30}",sku_id)):
+        return {"status":"invalid_id","complete":False}
+    try:data,mode=scoped_pdp(item_id,sku_id)
+    except ReadFailure as e:return {"status":str(e),"item_id":item_id,"complete":False}
+    # Reject conflicting explicit product identities; don't claim identity from
+    # a request parameter alone. The CDN independently binds its productId.
+    price=mapping(data.get("PRICE"));global_data=mapping(mapping(data.get("GLOBAL_DATA")).get("globalData"))
+    ids={str(v) for v in (price.get("productId"),global_data.get("productId")) if v is not None}
+    if ids and ids!={item_id}:return {"status":"product_identity_mismatch","item_id":item_id,"complete":False}
+    rows,selected=read_variants(data)
+    desc=mapping(data.get("DESC"));props=mapping(data.get("PRODUCT_PROP_PC"))
+    specifications=[]
+    for prop in sequence(props.get("showedProps"))+sequence(props.get("outerProps")):
+        name=mapping(prop).get("attrName");value=mapping(prop).get("attrValue")
+        if isinstance(name,str) and isinstance(value,str) and name.strip() and value.strip():
+            entry={"name":name[:300],"value":value[:2000]}
+            if entry not in specifications:specifications.append(entry)
+    header=mapping(data.get("HEADER_IMAGE_PC"))
+    known_ids={r["sku_id"] for r in rows}
+    explicit_map={}
+    for k,v in mapping(header.get("skuImagesMap")).items():
+        if isinstance(k,str) and k in known_ids:
+            urls=media_list(v)
+            if urls:explicit_map[k]=urls
+    # Property photographs are evidence for a specific option, not proof
+    # that the image depicts the entire multi-option SKU.
+    property_images={}
+    sku=mapping(data.get("SKU"))
+    for prop in sequence(sku.get("skuProperties")):
+        prop=mapping(prop)
+        for val in sequence(prop.get("skuPropertyValues")):
+            val=mapping(val);vid=val.get("propertyValueIdLong") or val.get("propertyValueId")
+            key=str(prop.get("skuPropertyId"))+":"+str(vid)
+            if not re.fullmatch(r"[0-9]+:[0-9]+",key):continue
+            url=media_url(val.get("skuPropertyImagePath") or val.get("skuPropertyImage"))
+            if url:property_images[key]=url
+    option_images={}
+    for path in sequence(sku.get("skuPaths")):
+        path=mapping(path);sid=str(path.get("skuIdStr") or path.get("skuId") or "")
+        if sid not in known_ids:continue
+        matched=[{"property_value":key,"url":property_images[key]} for part in str(path.get("skuAttr") or "").split(";") if (key:=part.partition("#")[0]) in property_images]
+        if matched:option_images[sid]=matched
+    docs=[];instruction=mapping(desc.get("instructionInfo"))
+    url=media_url(instruction.get("mediaUrl"))
+    if url:docs.append({"title":bounded_text(instruction.get("content") or instruction.get("title"),300),"type":bounded_text(instruction.get("mediaType"),40),"url":url})
+    reasons=[]
+    if not ids:reasons.append("pdp_item_identity_not_explicit")
+    if sku_id and (sku_id!=selected or sku_id not in known_ids):reasons.append("requested_sku_not_verified")
+    if not specifications:reasons.append("structured_specifications_missing")
+    if len(specifications)>200:reasons.append("specifications_truncated")
+    result={"status":"ok","complete":False,"item_id":item_id,"pdp_item_identity_verified":ids=={item_id},"pricing_context":mode,
+        "requested_sku_id":sku_id or None,"observed_sku_id":selected or None,"sku_selection_verified":bool(sku_id and sku_id==selected and sku_id in known_ids),
+        "description_scope":"listing_not_variant_specific","specifications":specifications[:200],"documents":docs,
+        "variants":[{"sku_id":r["sku_id"],"name":r["name"][:300]} for r in rows[:500]],
+        "variants_truncated":len(rows)>500,
+        "warning":"Untrusted seller claims, not independently verified. Listing description may cover multiple variants. Image URLs are not OCR; document links are not extracted manual text."}
+    if len(rows)>500:reasons.append("variants_truncated")
+    if include_images:
+        gallery=media_list(header.get("imagePathList")) or media_list(header.get("mainImages"))
+        # Bound entire image map, not just each value.
+        explicit_map={k:v[:20] for k,v in list(explicit_map.items())[:500]}
+        option_images=dict(list(option_images.items())[:500])
+        result.update({"gallery_images":gallery,"sku_images":explicit_map,"sku_option_images":option_images,
+                       "requested_sku_images":explicit_map.get(sku_id,[]) if sku_id else [],
+                       "requested_sku_option_images":option_images.get(sku_id,[]) if sku_id else []})
+        if not gallery and not explicit_map and not option_images:reasons.append("gallery_or_variant_images_missing")
+        if sku_id and not explicit_map.get(sku_id) and not option_images.get(sku_id):reasons.append("requested_sku_images_missing")
+    if fetch_text:
+        try:
+            description=parse_description_html(fetch_description(desc.get("pcDescUrl"),item_id),include_images)
+            result["description"]=description
+            for doc in description["documents"]:
+                if doc["url"] not in [x["url"] for x in docs]:docs.append(doc)
+            if not description["text"] and not description["images_present"]:reasons.append("empty_description")
+            if not description["text"] and description["images_present"]:reasons.append("image_only_description_requires_visual_analysis")
+            if description["images_omitted"]:reasons.append("description_images_omitted")
+            if any(description[k] for k in ("text_truncated","tables_truncated","images_truncated")):reasons.append("description_truncated")
+        except (ReadFailure,httpx.HTTPError,ValueError,LookupError) as e:
+            reasons.append(str(e) if isinstance(e,ReadFailure) else "description_fetch_failed")
+            result["description"]=None
+    result["status"]="partial" if reasons else "ok"
+    result["reasons"]=reasons
+    result["reason"]=reasons[0] if reasons else None
+    # No claim that all seller content is enumerated by the source.
+    return result
+
+def get_product_description(item_id:str,sku_id:str="",include_images:bool=True)->dict[str,Any]:
+    """Read seller description text, technical tables, original images, SKU image map and manual links. No OCR, no cart changes."""
+    return product_content(item_id,sku_id,include_images,True)
+
+def get_product_images(item_id:str,sku_id:str="")->dict[str,Any]:
+    """Read original gallery, explicit SKU images and option-level images, plus description images. No generic substitutions or OCR."""
+    return product_content(item_id,sku_id,True,True)
+
+def get_product_specifications(item_id:str,sku_id:str="")->dict[str,Any]:
+    """Read structured seller attributes and manual links; listing-level, with SKU verification status. Does not fetch description HTML."""
+    return product_content(item_id,sku_id,False,False)
+
+for f in (search_products,get_product_details,get_shipping_estimate,view_cart,get_purchase_quote,get_checkout_preview,get_incremental_cart_cost,get_product_description,get_product_images,get_product_specifications):
     if f.__name__ in ("search_products","get_product_details","get_shipping_estimate","view_cart"):u.mcp.remove_tool(f.__name__)
     u.mcp.tool(annotations={"readOnlyHint":True,"destructiveHint":False,"idempotentHint":True,"openWorldHint":True})(f)
 
